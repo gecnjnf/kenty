@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 function formatTime(value) {
   const date = new Date(value);
@@ -13,6 +13,8 @@ export default function Communities({ session, supabase, onNotice, onError }) {
   const [channelId, setChannelId] = useState('');
   const [messages, setMessages] = useState([]);
   const [people, setPeople] = useState({});
+  const peopleRef = useRef({});
+  const pendingPeopleRef = useRef(new Set());
   const [serverName, setServerName] = useState('');
   const [serverDescription, setServerDescription] = useState('');
   const [channelName, setChannelName] = useState('');
@@ -115,16 +117,30 @@ export default function Communities({ session, supabase, onNotice, onError }) {
       if (ids.length) {
         const { data: profiles } = await supabase.from('profiles')
           .select('id,username,display_name,avatar_url').in('id', ids);
-        if (active) setPeople(Object.fromEntries((profiles || []).map(person => [person.id, person])));
+        if (active) {
+          peopleRef.current = { ...peopleRef.current, ...Object.fromEntries((profiles || []).map(person => [person.id, person])) };
+          setPeople(peopleRef.current);
+        }
       }
     };
     const channel = supabase.channel('kenty:server-channel:' + channelId)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'channel_messages', filter: 'channel_id=eq.' + channelId }, async ({ new: incoming }) => {
         if (!active || !incoming?.id) return;
         setMessages(current => current.some(item => item.id === incoming.id) ? current : [...current, incoming].slice(-100));
-        if (!people[incoming.sender_id]) {
-          const { data } = await supabase.from('profiles').select('id,username,display_name,avatar_url').eq('id', incoming.sender_id).maybeSingle();
-          if (active && data) setPeople(current => ({ ...current, [data.id]: data }));
+        const senderId = incoming.sender_id;
+        const lookupKey = channelId + ':' + senderId;
+        if (senderId && !peopleRef.current[senderId] && !pendingPeopleRef.current.has(lookupKey)) {
+          pendingPeopleRef.current.add(lookupKey);
+          try {
+            const { data } = await supabase.from('profiles')
+              .select('id,username,display_name,avatar_url').eq('id', senderId).maybeSingle();
+            if (active && data) {
+              peopleRef.current = { ...peopleRef.current, [data.id]: data };
+              setPeople(peopleRef.current);
+            }
+          } finally {
+            pendingPeopleRef.current.delete(lookupKey);
+          }
         }
       })
       .subscribe(status => {
